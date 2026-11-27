@@ -1,13 +1,13 @@
 # PKBank — End-to-End Banking Data Pipeline on Databricks
 
-A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds five Gold analytics marts, orchestrates everything with four Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** and a **Genie** conversational agent.
+A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds six Gold analytics marts, orchestrates everything with four Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** and a **Genie** conversational agent.
 
 | | |
 | --- | --- |
 | **Workspace** | `dbc-74b9bcb5-736a.cloud.databricks.com` (serverless compute — no clusters to manage) |
 | **Catalog** | `banking` (Unity Catalog, managed Delta tables) |
 | **Sources** | Azure SQL Server `PK_Banking_DB` + UC Volume `/Volumes/banking/source/volume/` |
-| **Pipeline** | 6 source tables → 6 silver tables → 5 gold marts |
+| **Pipeline** | 7 source tables → 7 silver tables → 6 gold marts |
 | **Orchestration** | 4 Lakeflow Jobs (1 master + 3 child) |
 | **Status** | ✅ Master job green end-to-end (last runs SUCCESS) |
 
@@ -19,7 +19,8 @@ A fully **metadata-driven Medallion Architecture** pipeline that ingests banking
 Azure SQL Server                          UC Volume (blob files)
 banking-sql-server-01.database.           /Volumes/banking/source/volume/
 azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
-  schema `banking`:                          └── payment_gateway_logs/
+  schema `banking`:                          ├── payment_gateway_logs/
+                                             └── escrow_ledger/
   ├── customers    (4→5,000 rows)
   ├── accounts     (4,500→5,500)
   ├── transactions (14,637→19,637)
@@ -39,15 +40,16 @@ azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
      └──────────────────┬──────────────────┘
                         ▼
      ┌─────────────────────────────────────┐
-     │  GOLD · banking.gold (5 marts)      │  CREATE OR REPLACE AS SELECT
-     │  customer_360 · branch_performance  │  aggregations for analytics
-     │  daily_bank_kpi · risk_customer_…   │
-     │  transaction_channel_summary        │
+     │  GOLD · banking.gold (6 marts)      │  CREATE OR REPLACE AS SELECT
+      │  customer_360 · branch_performance  │  aggregations for analytics
+      │  daily_bank_kpi · risk_customer_…   │
+      │  transaction_channel_summary ·      │
+      │  escrow_summary                     │
      └──────────────────┬──────────────────┘
             ┌───────────┼───────────┐
             ▼           ▼           ▼
      AI/BI Dashboard   Genie      Gmail email
-     (4 pages, auto    agent      run summary
+     (5 pages, auto    agent      run summary
       refresh after    over gold  (status per
       each run)        marts     table)
 ```
@@ -56,7 +58,7 @@ azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
 
 No notebook hard-codes what to load. Every run reads its configuration from the `banking.metadata` schema:
 
-1. **`banking.metadata.tables`** — the master registry (11 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order).
+1. **`banking.metadata.tables`** — the master registry (13 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order).
 2. **`banking.metadata.table_parameters`** — per-table load config: `load_type` (MERGE / APPEND / FULL), `primary_key`, `watermark_column`.
 3. **`banking.metadata.table_watermarks`** — last successfully loaded position per table, enabling incremental extraction.
 4. **`banking.metadata.pipeline_runs`** — a run-by-run audit trail (run id, table, status, record counts) that the email notification reads to build its summary.
@@ -72,7 +74,7 @@ To onboard a **new source table**, you only add one row to `metadata.tables` plu
 | Storage | Delta Lake (managed) | Unity Catalog catalog `banking` with schemas `bronze` / `silver` / `gold` / `metadata` |
 | Governance | Unity Catalog + secret scope | Credentials in `banking-scope`; no secrets in code or Git |
 | Orchestration | Lakeflow Jobs | Master job + 3 child jobs, `for_each` task loops, task values |
-| Analytics | AI/BI Dashboards | Lakeview dashboard, 4 pages, dashboard subscription task |
+| Analytics | AI/BI Dashboards | Lakeview dashboard, 5 pages, dashboard subscription task |
 | Conversational AI | Genie | Agent over the gold marts |
 | Notification | Gmail SMTP | Per-run summary email (SUCCESS/FAILED per table) |
 
@@ -107,6 +109,7 @@ Silver_to_Gold/
     transaction_channel_summary.ipynb # gateway × device daily performance
     daily_bank_kpi.ipynb             # daily bank-wide KPIs
     risk_customer_summary.ipynb      # customers by risk grade
+    escrow_summary.ipynb             # escrow balances by type × status × month
 Setup_Metadata/
   01_Setup_Metadata.ipynb            # one-time: creates banking catalog/schemas and seeds
                                       #   metadata.tables / table_parameters
@@ -127,8 +130,9 @@ All gold notebooks follow the same fixed pattern: a Python cell running `spark.s
 | 4 | branches | Azure SQL `banking.branches` | FULL | branch_code | — |
 | 5 | credit_bureau_reports | Volume `…/credit_bureau_reports/` | MERGE | customer_id | bureau_pull_date |
 | 6 | payment_gateway_logs | Volume `…/payment_gateway_logs/` | APPEND | txn_id | processed_timestamp |
+| 7 | escrow_ledger | Volume `…/escrow_ledger/` | MERGE | escrow_id | updated_at |
 
-Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary.
+Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary, 12 escrow_ledger, 13 escrow_summary.
 
 ---
 
@@ -144,6 +148,7 @@ Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 
 | branches | 17 ⚠️ | branch_code, branch_name, city, state, region, created_at, insert/update_timestamp |
 | credit_bureau_reports | 5,000 | customer_id, credit_score, risk_grade, external_active_loans, external_overdue_amount, bureau_pull_date, _rescued_data, insert/update_timestamp |
 | payment_gateway_logs | 20,000 | txn_id, gateway_name, gateway_status, response_code, processing_time_ms, device_type, geo_location, processed_timestamp, _rescued_data, insert/update_timestamp |
+| escrow_ledger | 3,000 | escrow_id, account_id, counterparty_name, escrow_type, status, opened_amount, released_amount, current_balance, opened_date, released_date, updated_at, _rescued_data, insert/update_timestamp |
 
 Bronze mirrors the same columns (plus `insert_timestamp`) before cleansing. The blob tables keep raw string types in bronze (`_rescued_data` holds malformed lines) and are cast during silver loads.
 
@@ -156,6 +161,7 @@ Bronze mirrors the same columns (plus `insert_timestamp`) before cleansing. The 
 | **daily_bank_kpi** | 413 | date | total_customers/accounts/balance/transactions, avg_credit_score, high_risk_customers |
 | **risk_customer_summary** | 3 | risk grade | total_customers, avg_credit_score, total_external_loans, total_overdue_amount |
 | **transaction_channel_summary** | 6,148 | date × gateway × device | total/successful/failed transactions, avg_processing_time_ms |
+| **escrow_summary** | 359 | escrow_type × status × opened_month | total_escrows, distinct_accounts, total_opened/released_amount, total_current_balance, avg_days_to_release |
 
 > Row counts as of 2026-11-27; they evolve with each master-job run.
 
@@ -216,6 +222,12 @@ The `for_each` pattern means a table added to metadata is picked up without touc
 
 *Gateway success/failure split and device-type mix.*
 
+#### Escrow
+
+![Escrow](assets/escrow_dashboard.png)
+
+*Escrow balances by status, escrow counts by type, and monthly opened volume.*
+
 The images above are generated from the gold marts (in [`assets/`](assets/)); open the [live dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf) for interactive filtering and the latest numbers. A **dashboard task** at the end of every master run also emails a snapshot of the dashboard to the subscriber, so the numbers land in the inbox alongside the run summary.
 
 ### 🧞 [PK Banking Branch and Customer Performance Insights (Genie)](https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317)
@@ -237,11 +249,11 @@ Ask natural-language questions directly against the gold tables — e.g. *“Whi
    * `gmail_api_key` — a Gmail app password for the sending account
 2. **Azure SQL firewall** — allow the workspace serverless egress IP (Azure portal → server firewall rules; note the egress IP can rotate over time).
 3. **Metadata** — run `Setup_Metadata/01_Setup_Metadata.ipynb` to seed `banking.metadata.*`.
-4. **Volume files** — credit bureau and payment gateway files under `/Volumes/banking/source/volume/`.
+4. **Volume files** — credit bureau, payment gateway and escrow ledger files under `/Volumes/banking/source/volume/`.
 
 ### Run it
 
-Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 5 gold marts → emails the run summary → emails the dashboard snapshot.
+Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 6 gold marts → emails the run summary → emails the dashboard snapshot.
 
 To run a single table manually instead, set `table_metadata` (JSON with **both** `table_id` and `table_name`) plus `run_id` as job/notebook parameters — `Silver_to_Gold_Drive` raises `ValueError` when its widgets are empty.
 
