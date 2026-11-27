@@ -190,16 +190,33 @@ The `for_each` pattern means a table added to metadata is picked up without touc
 
 ## 7. Dashboard, Genie & Email
 
-### 📊 [PKBank Dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf)
+### 📊 [PKBank Dashboard — open live](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf)
 
-Four pages over the gold marts:
+#### Executive Dashboard
 
-* **Executive Dashboard** — counters: total customers, accounts, transactions, High Risk Customers
-* **Customer Insights** — customer segments (LOW/MEDIUM/HIGH), risk grades, Top 10 customers by total balance
-* **Branch Performance** — per-branch customers, accounts, deposits, transaction volume
-* **Transaction Channels** — gateway × device success/failure and processing times
+![Executive Dashboard](assets/executive_dashboard.png)
 
-A **dashboard task** at the end of every master run emails a snapshot of the dashboard to the subscriber, so the numbers land in the inbox alongside the run summary.
+*Headline KPIs: total customers, total deposits, total transactions, high-risk customers.*
+
+#### Customer Insights
+
+![Customer Insights](assets/customer_insights.png)
+
+*Value segments (HIGH/MEDIUM/LOW), risk-grade split, top customers by total balance.*
+
+#### Branch Performance
+
+![Branch Performance](assets/branch_performance.png)
+
+*Deposits, customers and transaction amounts per branch.*
+
+#### Transaction Channels
+
+![Transaction Channels](assets/transaction_channels.png)
+
+*Gateway success/failure split and device-type mix.*
+
+The images above are generated from the gold marts (in [`assets/`](assets/)); open the [live dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf) for interactive filtering and the latest numbers. A **dashboard task** at the end of every master run also emails a snapshot of the dashboard to the subscriber, so the numbers land in the inbox alongside the run summary.
 
 ### 🧞 [PK Banking Branch and Customer Performance Insights (Genie)](https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317)
 
