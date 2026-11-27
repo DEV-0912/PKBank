@@ -1,101 +1,266 @@
 # PKBank — End-to-End Banking Data Pipeline on Databricks
 
-A metadata-driven Medallion Architecture (Bronze → Silver → Gold) pipeline that ingests banking data from **Azure SQL Server** and **blob files (Unity Catalog Volume)** into Databricks, builds gold analytics marts, sends an email run summary, and powers an executive **AI/BI Dashboard** and a **Genie** conversational agent.
+A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds five Gold analytics marts, orchestrates everything with four Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** and a **Genie** conversational agent.
 
-## Architecture
+| | |
+| --- | --- |
+| **Workspace** | `dbc-74b9bcb5-736a.cloud.databricks.com` (serverless compute — no clusters to manage) |
+| **Catalog** | `banking` (Unity Catalog, managed Delta tables) |
+| **Sources** | Azure SQL Server `PK_Banking_DB` + UC Volume `/Volumes/banking/source/volume/` |
+| **Pipeline** | 6 source tables → 6 silver tables → 5 gold marts |
+| **Orchestration** | 4 Lakeflow Jobs (1 master + 3 child) |
+| **Status** | ✅ Master job green end-to-end (last runs SUCCESS) |
+
+---
+
+## 1. Architecture
 
 ```
-Azure SQL Server (PK_Banking_DB)          UC Volume (blob files)
-  customers / accounts /                  credit_bureau_reports /
-  transactions / branches                 payment_gateway_logs
+Azure SQL Server                          UC Volume (blob files)
+banking-sql-server-01.database.           /Volumes/banking/source/volume/
+azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
+  schema `banking`:                          └── payment_gateway_logs/
+  ├── customers    (4→5,000 rows)
+  ├── accounts     (4,500→5,500)
+  ├── transactions (14,637→19,637)
+  └── branches     (4)
         │                                        │
-        └────────────┬───────────────────────────┘
-                     ▼
-              Bronze (banking.bronze)      ← raw loads, append-only
-                     ▼
-              Silver (banking.silver)     ← MERGE / APPEND / FULL per table
-                     ▼
-              Gold (banking.gold)         ← 5 analytics marts
-                     ▼
-     ┌───────────────┼──────────────────┐
-     ▼               ▼                  ▼
-AI/BI Dashboard   Genie Agent     Gmail email run summary
+        └───────────────┬────────────────────────┘
+                        ▼
+     ┌─────────────────────────────────────┐
+     │  BRONZE · banking.bronze            │  raw loads, append-only,
+     │  + insert_timestamp audit column    │  no transformations
+     └──────────────────┬──────────────────┘
+                        ▼
+     ┌─────────────────────────────────────┐
+     │  SILVER · banking.silver            │  MERGE / APPEND / FULL per table,
+     │  + update_timestamp lineage         │  dedup on primary key,
+     │                                     │  watermark-based incremental loads
+     └──────────────────┬──────────────────┘
+                        ▼
+     ┌─────────────────────────────────────┐
+     │  GOLD · banking.gold (5 marts)      │  CREATE OR REPLACE AS SELECT
+     │  customer_360 · branch_performance  │  aggregations for analytics
+     │  daily_bank_kpi · risk_customer_…   │
+     │  transaction_channel_summary        │
+     └──────────────────┬──────────────────┘
+            ┌───────────┼───────────┐
+            ▼           ▼           ▼
+     AI/BI Dashboard   Genie      Gmail email
+     (4 pages, auto    agent      run summary
+      refresh after    over gold  (status per
+      each run)        marts     table)
 ```
 
-Everything is **metadata-driven**: `banking.metadata.tables` (11 entries) defines sources, load types and load order; `table_parameters`, `table_watermarks` and `pipeline_runs` track incremental state.
+### How the metadata-driven design works
 
-## Tech Stack
+No notebook hard-codes what to load. Every run reads its configuration from the `banking.metadata` schema:
 
-* **Platform:** Databricks (serverless compute — no clusters to manage)
-* **Sources:** Azure SQL Server (`banking-sql-server-01.database.windows.net:1433`, DB `PK_Banking_DB`, schema `banking`) via JDBC; blob files via UC Volume `/Volumes/banking/source/volume/`
-* **Processing:** PySpark + SQL notebooks, parameterized with widgets; credentials stored in Databricks secret scope `banking-scope` (never hard-coded)
-* **Storage & governance:** Unity Catalog catalog `banking` — schemas `bronze`, `silver`, `gold`, `metadata` (managed Delta tables)
-* **Orchestration:** 4 Lakeflow Jobs (master + 3 child jobs)
-* **Analytics:** AI/BI Dashboard + Genie Agent
-* **Notification:** Gmail SMTP email on run completion
+1. **`banking.metadata.tables`** — the master registry (11 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order).
+2. **`banking.metadata.table_parameters`** — per-table load config: `load_type` (MERGE / APPEND / FULL), `primary_key`, `watermark_column`.
+3. **`banking.metadata.table_watermarks`** — last successfully loaded position per table, enabling incremental extraction.
+4. **`banking.metadata.pipeline_runs`** — a run-by-run audit trail (run id, table, status, record counts) that the email notification reads to build its summary.
 
-## Repository Structure
+To onboard a **new source table**, you only add one row to `metadata.tables` plus its parameters — the jobs, loops and notebooks pick it up automatically on the next run. Same for a new **gold mart**: drop a notebook into `Silver_to_Gold/gold_transformations/` named after the table and register it in metadata.
+
+## 2. Tech Stack
+
+| Layer | Technology | Detail |
+| --- | --- | --- |
+| Ingestion | Spark JDBC | MSSQL JDBC driver against Azure SQL; blob files read from a UC Volume |
+| Processing | PySpark + SQL | Serverless compute; notebooks parameterized with widgets (`dbutils.widgets`) |
+| Storage | Delta Lake (managed) | Unity Catalog catalog `banking` with schemas `bronze` / `silver` / `gold` / `metadata` |
+| Governance | Unity Catalog + secret scope | Credentials in `banking-scope`; no secrets in code or Git |
+| Orchestration | Lakeflow Jobs | Master job + 3 child jobs, `for_each` task loops, task values |
+| Analytics | AI/BI Dashboards | Lakeview dashboard, 4 pages, dashboard subscription task |
+| Conversational AI | Genie | Agent over the gold marts |
+| Notification | Gmail SMTP | Per-run summary email (SUCCESS/FAILED per table) |
+
+---
+
+## 3. Repository Structure
 
 ```
 Source_to_Silver/
-  00_Setup_Secret_Scope.ipynb        # create secret scope + SQL Server connection JSON secret
-  01_Read_Tables_List.py             # read banking.metadata.tables, set table_metadata task value
-  02_Read_Table_Parameters.ipynb     # read load parameters (source, load type, keys, watermark)
-  03_Source_to_Bronze.ipynb         # ingest SQL Server (JDBC) / blob (volume) → bronze
-  04_Bronze_to_Silver.ipynb          # bronze → silver (MERGE / APPEND / FULL)
+  00_Setup_Secret_Scope.ipynb        # one-time: create secret scope `banking-scope` and
+                                      #   `sqlserver-connection-json` (host, port, database,
+                                      #   user, password, driver)
+  01_Read_Tables_List.py             # reads banking.metadata.tables (WHERE active_flag),
+                                      #   filters by source_system param, sets task value
+                                      #   `table_metadata` (JSON) for the for_each loop
+  02_Read_Table_Parameters.ipynb     # reads table_parameters + watermarks for the incoming
+                                      #   table_metadata, sets task value `table_parameters`
+  03_Source_to_Bronze.ipynb          # connects to SQL Server (JDBC) or volume, extracts
+                                      #   (watermark-filtered where applicable), appends to
+                                      #   banking.bronze.<table> with insert_timestamp
+  04_Bronze_to_Silver.ipynb          # bronze → silver using the table's load strategy:
+                                      #   MERGE (upsert on PK), APPEND (new rows only),
+                                      #   FULL (full copy); adds update_timestamp
 Silver_to_Gold/
-  Silver_to_Gold_Drive.ipynb        # gold orchestrator (run_id + table_metadata widgets)
+  Silver_to_Gold_Drive.ipynb         # gold orchestrator — widgets: run_id + table_metadata
+                                      #   (needs BOTH table_id and table_name); guards with
+                                      #   ValueError if empty; runs the matching child notebook
   gold_transformations/
-    customer_360.ipynb               # per-customer 360 view
-    branch_performance.ipynb         # branch-level KPIs
-    transaction_channel_summary.ipynb
-    daily_bank_kpi.ipynb             # daily totals (accounts, balances, transactions)
-    risk_customer_summary.ipynb      # risk-grade customer summary
+    customer_360.ipynb               # per-customer 360° view (see §5); includes an idempotent
+                                      #   silver repair cell (dedup via INSERT … REPLACE WHERE)
+    branch_performance.ipynb         # per-branch KPIs
+    transaction_channel_summary.ipynb # gateway × device daily performance
+    daily_bank_kpi.ipynb             # daily bank-wide KPIs
+    risk_customer_summary.ipynb      # customers by risk grade
 Setup_Metadata/
-  01_Setup_Metadata.ipynb           # seeds banking.metadata.* tables
+  01_Setup_Metadata.ipynb            # one-time: creates banking catalog/schemas and seeds
+                                      #   metadata.tables / table_parameters
 Email_Notification/
-  Send_Email.ipynb                   # Gmail SMTP run summary (SUCCESS/FAILED per table)
+  Send_Email.ipynb                   # Gmail SMTP summary driven by run_id widget; reads
+                                      #   banking.metadata.pipeline_runs; app-password secret
 ```
 
-## Orchestration (Jobs)
+All gold notebooks follow the same fixed pattern: a Python cell running `spark.sql("""CREATE OR REPLACE TABLE banking.gold.<name> AS SELECT …""")`, a row-count check, and `dbutils.notebook.exit(<count>)` so the driver can capture results.
 
-| Job | ID | What it does |
+## 4. Source Configuration (as stored in metadata)
+
+| # | Table | Source | Load | Primary key | Watermark |
+| --- | --- | --- | --- | --- | --- |
+| 1 | customers | Azure SQL `banking.customers` | MERGE | customer_id | updated_at |
+| 2 | accounts | Azure SQL `banking.accounts` | MERGE | account_id | updated_at |
+| 3 | transactions | Azure SQL `banking.transactions` | APPEND | txn_id | txn_timestamp |
+| 4 | branches | Azure SQL `banking.branches` | FULL | branch_code | — |
+| 5 | credit_bureau_reports | Volume `…/credit_bureau_reports/` | MERGE | customer_id | bureau_pull_date |
+| 6 | payment_gateway_logs | Volume `…/payment_gateway_logs/` | APPEND | txn_id | processed_timestamp |
+
+Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary.
+
+---
+
+## 5. Data Model (data dictionary)
+
+### Silver (deduplicated business data)
+
+| Table | Rows | Columns |
 | --- | --- | --- |
-| [PKBank_Master_job](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/810393816920141) | 810393816920141 | Top-level: SQL Server + blob ingestion in parallel → Silver_to_Gold → Send_Email → dashboard subscription |
-| [PKBank_Source_to_Silver](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/51239090741151) | 51239090741151 | Reads table list, for-each loop (concurrency 4) over source tables |
-| [PKBank_Source_to_Silver_inner](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/340359519935274) | 340359519935274 | Chains notebooks 02 → 03 → 04 for a single table |
-| [PKBank_Silver_to_Gold](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/486501818413098) | 486501818413098 | Reads table list, for-each loop over the 5 gold marts |
+| customers | 5,000 | customer_id, first_name, last_name, date_of_birth, pan_number, email, phone_number, kyc_status, branch_code, created_at, updated_at, insert/update_timestamp |
+| accounts | 5,500 | account_id, customer_id, account_type, balance, currency, branch_code, status, opened_date, created_at, updated_at, insert/update_timestamp |
+| transactions | 19,637 | txn_id, account_id, txn_type, amount, txn_timestamp, channel, status, created_at, insert/update_timestamp |
+| branches | 17 ⚠️ | branch_code, branch_name, city, state, region, created_at, insert/update_timestamp |
+| credit_bureau_reports | 5,000 | customer_id, credit_score, risk_grade, external_active_loans, external_overdue_amount, bureau_pull_date, _rescued_data, insert/update_timestamp |
+| payment_gateway_logs | 20,000 | txn_id, gateway_name, gateway_status, response_code, processing_time_ms, device_type, geo_location, processed_timestamp, _rescued_data, insert/update_timestamp |
 
-Load types: `customers` MERGE · `accounts` MERGE · `transactions` APPEND · `branches` FULL · blob tables via volume.
+Bronze mirrors the same columns (plus `insert_timestamp`) before cleansing. The blob tables keep raw string types in bronze (`_rescued_data` holds malformed lines) and are cast during silver loads.
 
-## Data Marts (Gold)
+### Gold (analytics marts)
 
-| Table | Rows | Description |
+| Mart | Rows | Grain | Key measures |
+| --- | --- | --- | --- |
+| **customer_360** | 19,343 | customer | total_accounts, total_balance, total_transactions, total_transaction_amount, credit_score, risk_grade, external loans/overdue, derived `customer_segment` (LOW/MEDIUM/HIGH) — joins customers + accounts + transactions + credit bureau |
+| **branch_performance** | 5 | branch | total_customers, total_accounts, total_deposits, total_transactions, total_transaction_amount |
+| **daily_bank_kpi** | 413 | date | total_customers/accounts/balance/transactions, avg_credit_score, high_risk_customers |
+| **risk_customer_summary** | 3 | risk grade | total_customers, avg_credit_score, total_external_loans, total_overdue_amount |
+| **transaction_channel_summary** | 6,148 | date × gateway × device | total/successful/failed transactions, avg_processing_time_ms |
+
+> Row counts as of 2026-11-27; they evolve with each master-job run.
+
+## 6. Orchestration — the 4 Jobs
+
+### Master job
+
+**[PKBank_Master_job](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/810393816920141)** (id `810393816920141`) — one run does everything:
+
+```
+PKBank_Master_job
+├── 1. Source_to_Silver_SQLSERVER ───┐  run PKBank_Source_to_Silver
+├── 2. clone_of_Source_to_Silver_BLOB ┘  twice, IN PARALLEL:
+│        · task 1 with job param source_system=sqlserver
+│        · task 2 with job param source_system=blob
+│        (each filters banking.metadata.tables by source_system)
+├── 3. Silver_to_Gold   (runs after BOTH finish) → PKBank_Silver_to_Gold
+├── 4. Send_Email       (notebook, run_id={{job.run_id}}) → Gmail summary
+└── 5. PKBank           (dashboard task) → dashboard snapshot email
+                          to the subscriber list
+```
+
+### Child jobs
+
+| Job | Chain |
+| --- | --- |
+| **PKBank_Source_to_Silver** ([id 51239090741151](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/51239090741151)) | `01_Read_Tables_List` → **for_each** loop over `table_metadata` (concurrency 4) → inner job per table |
+| **PKBank_Source_to_Silver_inner** ([id 340359519935274](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/340359519935274)) | `02_Read_Table_Parameters` (sets task value `table_parameters`) → `03_Source_to_Bronze` → `04_Bronze_to_Silver`, with `{{tasks.Get_list_of_Parameters.values.table_parameters}}` passed down |
+| **PKBank_Silver_to_Gold** ([id 486501818413098](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/486501818413098)) | `01_Read_Tables_List` → **for_each** over gold tables → `Silver_to_Gold_Drive` per table |
+
+The `for_each` pattern means a table added to metadata is picked up without touching any job definition; concurrency 4 keeps 4 tables loading in parallel.
+
+## 7. Dashboard, Genie & Email
+
+### 📊 [PKBank Dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf)
+
+Four pages over the gold marts:
+
+* **Executive Dashboard** — counters: total customers, accounts, transactions, High Risk Customers
+* **Customer Insights** — customer segments (LOW/MEDIUM/HIGH), risk grades, Top 10 customers by total balance
+* **Branch Performance** — per-branch customers, accounts, deposits, transaction volume
+* **Transaction Channels** — gateway × device success/failure and processing times
+
+A **dashboard task** at the end of every master run emails a snapshot of the dashboard to the subscriber, so the numbers land in the inbox alongside the run summary.
+
+### 🧞 [PK Banking Branch and Customer Performance Insights (Genie)](https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317)
+
+Ask natural-language questions directly against the gold tables — e.g. *“Which branch has the most high-risk customers?”*, *“Show monthly transaction volume by channel”*, *“Who are the top 10 customers by balance and what's their risk grade?”*.
+
+### ✉️ Email notification
+
+`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Credentials come from secret scope `banking-scope` — never stored in the repo.
+
+---
+
+## 8. How to Run
+
+### Prerequisites (one-time)
+
+1. **Secrets** — scope `banking-scope` with:
+   * `sqlserver-connection-json` — connection JSON `{host, port, database, user, password, driver}` (see `00_Setup_Secret_Scope.ipynb`)
+   * `gmail_api_key` — a Gmail app password for the sending account
+2. **Azure SQL firewall** — allow the workspace serverless egress IP (Azure portal → server firewall rules; note the egress IP can rotate over time).
+3. **Metadata** — run `Setup_Metadata/01_Setup_Metadata.ipynb` to seed `banking.metadata.*`.
+4. **Volume files** — credit bureau and payment gateway files under `/Volumes/banking/source/volume/`.
+
+### Run it
+
+Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 5 gold marts → emails the run summary → emails the dashboard snapshot.
+
+To run a single table manually instead, set `table_metadata` (JSON with **both** `table_id` and `table_name`) plus `run_id` as job/notebook parameters — `Silver_to_Gold_Drive` raises `ValueError` when its widgets are empty.
+
+---
+
+## 9. Project History — Issues Hit & Fixed
+
+| Date | Issue | Fix |
 | --- | --- | --- |
-| `banking.gold.customer_360` | 19,343 | Customer 360 view (segments, balances, risk grade) |
-| `banking.gold.branch_performance` | 5 | Branch-level KPIs |
-| `banking.gold.daily_bank_kpi` | 413 | Daily bank KPIs |
-| `banking.gold.risk_customer_summary` | 3 | Risk-grade summaries |
-| `banking.gold.transaction_channel_summary` | 6,148 | Transactions by channel |
+| 2026-11-26 | JDBC connection failed (`SQLSTATE HV000`) — Azure SQL firewall blocked the serverless egress IP | Firewall rule added for the egress IP range |
+| 2026-11-26 | `Invalid object name 'dbo.customers'` | Source tables live in schema `banking`, not `dbo` — fixed via `source_schema` in metadata |
+| 2026-11-26 | `banking.bronze` schema missing on first run | `CREATE SCHEMA IF NOT EXISTS` guards added to 03 |
+| 2026-11-27 | Job run failed: `Task value … not found` — 04 referenced the wrong task's values | 04 now takes `{{tasks.Get_list_of_Parameters.values.table_parameters}}` |
+| 2026-11-27 | SMTP `SMTPServerDisconnected` — Gmail account didn't match the app password | Secret updated with the correct account's app password; recipient corrected |
+| 2026-11-27 | Silver corruption after manual test runs (duplicated customers/branches) | Idempotent repair cell: ROW_NUMBER dedup views + `INSERT INTO … REPLACE WHERE` atomic replace |
 
-Silver layer (deduplicated): customers 5,000 · accounts 5,500 · transactions 19,637 · branches 17 · credit_bureau_reports 5,000 · payment_gateway_logs 20,000.
+## 10. Known Issues / TODO
 
-## Dashboard & Genie
+* **Bronze FULL loads append instead of replacing** — `bronze.branches` (and `silver.branches`, 17 rows) re-fan-out on every FULL run; fix needed in `03_Source_to_Bronze` (use `INSERT … REPLACE WHERE` or overwrite), followed by a one-time silver re-dedup.
+* **gold.customer_360 has 19,343 rows for 5,000 customers** — likely a join fan-out (multiple credit-bureau rows per customer); worth reviewing the mart definition.
+* Source data contains duplicate customer names under different IDs (Top Customers table shows repeated names) — source artifact, left as-is.
+* `/Workspace/PKBank` is the **live copy** the jobs execute from; this repo mirrors it. To make Git the source of truth, re-point job notebook paths to the Git folder.
 
-* **[PKBank Dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf)** — Executive Dashboard (customers, accounts, transactions, high-risk customers), Customer Insights, Branch Performance, and Transaction Channels pages. Refreshed automatically at the end of every master job run via the dashboard subscription task.
-* **[PK Banking Branch and Customer Performance Insights (Genie)](https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317)** — ask natural-language questions about branch and customer performance against the gold tables.
+---
 
-## How to Run
+## 11. Quick Links
 
-1. Prerequisites: secret scope `banking-scope` with the SQL Server connection JSON and Gmail app password (see `00_Setup_Secret_Scope.ipynb`); Azure SQL firewall must allow the workspace egress IP.
-2. Seed metadata once via `Setup_Metadata/01_Setup_Metadata.ipynb`.
-3. Run the master job: **PKBank_Master_job** → everything flows: ingestion → silver → gold → email → dashboard.
-
-## Notes & Known Issues
-
-* Bronze is append-only; FULL loads append instead of replacing (e.g. `bronze.branches` accumulates duplicates — silver needs re-dedup). Fix planned in `03_Source_to_Bronze`.
-* SQL Server source tables live in the `banking` schema, not `dbo`.
-* The workspace folder `/Workspace/PKBank` is the live copy jobs run from; this repo mirrors it. Re-point job paths to the Git folder to make Git the source of truth.
+| Asset | Link |
+| --- | --- |
+| GitHub repo | https://github.com/DEV-0912/PKBank |
+| Dashboard | https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf |
+| Genie (PK Banking Insights) | https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317 |
+| Master job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/810393816920141 |
+| Source_to_Silver job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/51239090741151 |
+| Source_to_Silver_inner job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/340359519935274 |
+| Silver_to_Gold job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/486501818413098 |
 
 ---
 
