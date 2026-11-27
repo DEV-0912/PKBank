@@ -258,16 +258,8 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 | 2026-11-27 | SMTP `SMTPServerDisconnected` — Gmail account didn't match the app password | Secret updated with the correct account's app password; recipient corrected |
 | 2026-11-27 | Silver corruption after manual test runs (duplicated customers/branches) | Idempotent repair cell: ROW_NUMBER dedup views + `INSERT INTO … REPLACE WHERE` atomic replace |
 
-## 10. Known Issues / TODO
 
-* **Bronze FULL loads append instead of replacing** — `bronze.branches` (and `silver.branches`, 17 rows) re-fan-out on every FULL run; fix needed in `03_Source_to_Bronze` (use `INSERT … REPLACE WHERE` or overwrite), followed by a one-time silver re-dedup.
-* **gold.customer_360 has 19,343 rows for 5,000 customers** — likely a join fan-out (multiple credit-bureau rows per customer); worth reviewing the mart definition.
-* Source data contains duplicate customer names under different IDs (Top Customers table shows repeated names) — source artifact, left as-is.
-* `/Workspace/PKBank` is the **live copy** the jobs execute from; this repo mirrors it. To make Git the source of truth, re-point job notebook paths to the Git folder.
-
----
-
-## 11. Quick Links
+## 10. Quick Links
 
 | Asset | Link |
 | --- | --- |
