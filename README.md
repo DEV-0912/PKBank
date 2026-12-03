@@ -1,13 +1,13 @@
 # PKBank — End-to-End Banking Data Pipeline on Databricks
 
-A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds six Gold analytics marts, orchestrates everything with four Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** and a **Genie** conversational agent.
+A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds eight Gold analytics marts, orchestrates everything with four Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** and a **Genie** conversational agent.
 
 | | |
 | --- | --- |
 | **Workspace** | `dbc-74b9bcb5-736a.cloud.databricks.com` (serverless compute — no clusters to manage) |
 | **Catalog** | `banking` (Unity Catalog, managed Delta tables) |
 | **Sources** | Azure SQL Server `PK_Banking_DB` + UC Volume `/Volumes/banking/source/volume/` |
-| **Pipeline** | 7 source tables → 7 silver tables → 6 gold marts |
+| **Pipeline** | 7 source tables → 7 silver tables (+ DQ quarantine) → 8 gold marts |
 | **Orchestration** | 4 Lakeflow Jobs (1 master + 3 child) |
 | **Status** | ✅ Master job green end-to-end (last runs SUCCESS) |
 
@@ -37,14 +37,16 @@ azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
      │  SILVER · banking.silver            │  MERGE / APPEND / FULL per table,
      │  + update_timestamp lineage         │  dedup on primary key,
      │                                     │  watermark-based incremental loads
+     │                                     │  + escrow DQ gate → quarantine
      └──────────────────┬──────────────────┘
                         ▼
      ┌─────────────────────────────────────┐
-     │  GOLD · banking.gold (6 marts)      │  CREATE OR REPLACE AS SELECT
+     │  GOLD · banking.gold (8 marts)      │  CREATE OR REPLACE AS SELECT
       │  customer_360 · branch_performance  │  aggregations for analytics
       │  daily_bank_kpi · risk_customer_…   │
       │  transaction_channel_summary ·      │
-      │  escrow_summary                     │
+      │  escrow_summary · escrow_monthly_…  │
+      │  escrow_account_detail              │
      └──────────────────┬──────────────────┘
             ┌───────────┼───────────┐
             ▼           ▼           ▼
@@ -58,7 +60,7 @@ azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
 
 No notebook hard-codes what to load. Every run reads its configuration from the `banking.metadata` schema:
 
-1. **`banking.metadata.tables`** — the master registry (13 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order).
+1. **`banking.metadata.tables`** — the master registry (15 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order).
 2. **`banking.metadata.table_parameters`** — per-table load config: `load_type` (MERGE / APPEND / FULL), `primary_key`, `watermark_column`.
 3. **`banking.metadata.table_watermarks`** — last successfully loaded position per table, enabling incremental extraction.
 4. **`banking.metadata.pipeline_runs`** — a run-by-run audit trail (run id, table, status, record counts) that the email notification reads to build its summary.
@@ -97,7 +99,12 @@ Source_to_Silver/
                                       #   banking.bronze.<table> with insert_timestamp
   04_Bronze_to_Silver.ipynb          # bronze → silver using the table's load strategy:
                                       #   MERGE (upsert on PK), APPEND (new rows only),
-                                      #   FULL (full copy); adds update_timestamp
+                                      #   FULL (full copy); adds update_timestamp; runs the
+                                      #   registered DQ gate first (escrow)
+  silver_dq/
+    escrow_ledger_dq.ipynb            # escrow DQ gate: 11 rules (types, non-negative
+                                      #   amounts, balance identity, status whitelist,
+                                      #   FK vs silver.accounts); rejects quarantined
 Silver_to_Gold/
   Silver_to_Gold_Drive.ipynb         # gold orchestrator — widgets: run_id + table_metadata
                                       #   (needs BOTH table_id and table_name); guards with
@@ -109,7 +116,11 @@ Silver_to_Gold/
     transaction_channel_summary.ipynb # gateway × device daily performance
     daily_bank_kpi.ipynb             # daily bank-wide KPIs
     risk_customer_summary.ipynb      # customers by risk grade
-    escrow_summary.ipynb             # escrow balances by type × status × month
+    escrow_summary.ipynb             # escrow balances by type × status × opened_month
+    escrow_monthly_trend.ipynb       # monthly opened vs released events (FULL OUTER
+                                      #   join, dual reconciliation asserts)
+    escrow_account_detail.ipynb      # 1:1 escrow grain: account context, overdue /
+                                      #   pending-release flags, days metrics
 Setup_Metadata/
   01_Setup_Metadata.ipynb            # one-time: creates banking catalog/schemas and seeds
                                       #   metadata.tables / table_parameters
@@ -132,7 +143,7 @@ All gold notebooks follow the same fixed pattern: a Python cell running `spark.s
 | 6 | payment_gateway_logs | Volume `…/payment_gateway_logs/` | APPEND | txn_id | processed_timestamp |
 | 7 | escrow_ledger | Volume `…/escrow_ledger/` | MERGE | escrow_id | updated_at |
 
-Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary, 12 escrow_ledger, 13 escrow_summary.
+Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary, 13 escrow_summary, 14 escrow_monthly_trend, 15 escrow_account_detail. Silver source table 12 (`escrow_ledger`, blob) feeds them.
 
 ---
 
@@ -148,9 +159,12 @@ Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 
 | branches | 17 ⚠️ | branch_code, branch_name, city, state, region, created_at, insert/update_timestamp |
 | credit_bureau_reports | 5,000 | customer_id, credit_score, risk_grade, external_active_loans, external_overdue_amount, bureau_pull_date, _rescued_data, insert/update_timestamp |
 | payment_gateway_logs | 20,000 | txn_id, gateway_name, gateway_status, response_code, processing_time_ms, device_type, geo_location, processed_timestamp, _rescued_data, insert/update_timestamp |
-| escrow_ledger | 3,000 | escrow_id, account_id, counterparty_name, escrow_type, status, opened_amount, released_amount, current_balance, opened_date, released_date, updated_at, _rescued_data, insert/update_timestamp |
+| escrow_ledger | 2,601 | escrow_id, account_id, counterparty_name, escrow_type, status, opened_amount, released_amount, current_balance, opened_date, expected_release_date, released_date, updated_at, insert/update_timestamp |
+| escrow_ledger_rejects | 2 | rows that failed the DQ gate: same escrow columns + reject_run_id, reject_reasons (every failed rule) |
 
 Bronze mirrors the same columns (plus `insert_timestamp`) before cleansing. The blob tables keep raw string types in bronze (`_rescued_data` holds malformed lines) and are cast during silver loads.
+
+**Escrow DQ gate** — `04_Bronze_to_Silver` routes escrow rows through `silver_dq/escrow_ledger_dq.ipynb` (11 rules: type casts, non-negative amounts, `opened_amount = released_amount + current_balance`, status whitelist, valid dates, FK — `account_id` must exist in `silver.accounts`). Failing rows never reach silver: they land in `banking.silver.escrow_ledger_rejects` stamped with `reject_run_id` + `reject_reasons`, and the run's email reports them.
 
 ### Gold (analytics marts)
 
@@ -161,9 +175,11 @@ Bronze mirrors the same columns (plus `insert_timestamp`) before cleansing. The 
 | **daily_bank_kpi** | 413 | date | total_customers/accounts/balance/transactions, avg_credit_score, high_risk_customers |
 | **risk_customer_summary** | 3 | risk grade | total_customers, avg_credit_score, total_external_loans, total_overdue_amount |
 | **transaction_channel_summary** | 6,148 | date × gateway × device | total/successful/failed transactions, avg_processing_time_ms |
-| **escrow_summary** | 359 | escrow_type × status × opened_month | total_escrows, distinct_accounts, total_opened/released_amount, total_current_balance, avg_days_to_release |
+| **escrow_summary** | 546 | escrow_type × status × opened_month | total_escrows, distinct_accounts, pending/overdue counts, total_opened/released_amount, total_current_balance, avg_days_to_release |
+| **escrow_monthly_trend** | 36 | month | escrows_opened/released, amounts_opened/released, avg_days_to_release |
+| **escrow_account_detail** | 2,601 | escrow | account + branch context, days_open, days_to_release, days_until_due, is_overdue, is_pending_release, released_pct |
 
-> Row counts as of 2026-11-27; they evolve with each master-job run.
+> Row counts as of 2026-12-03; they evolve with each master-job run.
 
 ## 6. Orchestration — the 4 Jobs
 
@@ -226,17 +242,19 @@ The `for_each` pattern means a table added to metadata is picked up without touc
 
 ![Escrow](assets/escrow_dashboard.png)
 
-*Escrow balances by status, escrow counts by type, and monthly opened volume.*
+*7 KPIs (funds held, total deposited, total released, active, pending release, overdue, avg. days to release) plus balances by status, counts by type, opened-by-month and released-by-month trends, opened vs released comparison, top-10 escrows by balance, and the overdue escrow list.*
 
 The images above are generated from the gold marts (in [`assets/`](assets/)); open the [live dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf) for interactive filtering and the latest numbers. A **dashboard task** at the end of every master run also emails a snapshot of the dashboard to the subscriber, so the numbers land in the inbox alongside the run summary.
 
 ### 🧞 [PK Banking Branch and Customer Performance Insights (Genie)](https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317)
 
-Ask natural-language questions directly against the gold tables — e.g. *“Which branch has the most high-risk customers?”*, *“Show monthly transaction volume by channel”*, *“Who are the top 10 customers by balance and what's their risk grade?”*.
+Ask natural-language questions directly against the gold tables — e.g. *“Which branch has the most high-risk customers?”*, *“Show monthly transaction volume by channel”*, *“Who are the top 10 customers by balance and what's their risk grade?”*. The space spans **8 tables** — the five banking marts plus all three escrow marts — with escrow sample questions such as *“How much is currently held in escrow?”* and *“Which escrow types have the most overdue releases?”*.
 
 ### ✉️ Email notification
 
-`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Credentials come from secret scope `banking-scope` — never stored in the repo.
+`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Escrow runs add a **data-quality quarantine section**: rejected rows for the run (from `silver.escrow_ledger_rejects`, grouped by escrow type and reject reasons) render as a second table, and the subject line carries `Quarantined: N` so a DQ breach is visible before the email is opened. A failed SMTP send now **raises** instead of logging silently, so the job task fails loudly.
+
+Credentials come from secret scope `banking-scope` — never stored in the repo.
 
 ---
 
@@ -253,7 +271,7 @@ Ask natural-language questions directly against the gold tables — e.g. *“Whi
 
 ### Run it
 
-Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 6 gold marts → emails the run summary → emails the dashboard snapshot.
+Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 8 gold marts → emails the run summary → emails the dashboard snapshot.
 
 To run a single table manually instead, set `table_metadata` (JSON with **both** `table_id` and `table_name`) plus `run_id` as job/notebook parameters — `Silver_to_Gold_Drive` raises `ValueError` when its widgets are empty.
 
@@ -269,6 +287,9 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 | 2026-11-27 | Job run failed: `Task value … not found` — 04 referenced the wrong task's values | 04 now takes `{{tasks.Get_list_of_Parameters.values.table_parameters}}` |
 | 2026-11-27 | SMTP `SMTPServerDisconnected` — Gmail account didn't match the app password | Secret updated with the correct account's app password; recipient corrected |
 | 2026-11-27 | Silver corruption after manual test runs (duplicated customers/branches) | Idempotent repair cell: ROW_NUMBER dedup views + `INSERT INTO … REPLACE WHERE` atomic replace |
+| 2026-12-02 | Escrow source rows used invalid `PENDING_RELEASE` status and future dates | Status domain normalized to `PENDING`; source CSVs regenerated with valid dates |
+| 2026-12-03 | Gmail send failures were swallowed (task stayed green even on SMTP error) | `Send_Email` re-raises after logging, so failures surface in the job |
+| 2026-12-03 | End-to-end validation: new/update/reject/reprocess scenarios + full master job | All verified (runs 20261203001, 20261203002; job run 222864900155578 — all SUCCESS) |
 
 
 ## 10. Quick Links
@@ -285,4 +306,4 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 
 ---
 
-*Last updated: 2026-11-27*
+*Last updated: 2026-12-03*
