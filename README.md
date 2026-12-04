@@ -1,15 +1,15 @@
 # PKBank — End-to-End Banking Data Pipeline on Databricks
 
-A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds eight Gold analytics marts, orchestrates everything with four Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** and a **Genie** conversational agent.
+A fully **metadata-driven Medallion Architecture** pipeline that ingests banking data from two source systems (**Azure SQL Server** and **blob files in a Unity Catalog Volume**), lands it raw in Bronze, cleans and deduplicates it into Silver, builds eight Gold analytics marts, adds an **AI/ML intelligence layer** (transaction anomaly detection + customer risk scoring into two more gold tables), orchestrates everything with five Lakeflow Jobs, sends a Gmail run summary on every execution, and serves the results through an **AI/BI Dashboard** (6 pages, including AI Banking Intelligence) and a **Genie** conversational agent.
 
 | | |
 | --- | --- |
 | **Workspace** | `dbc-74b9bcb5-736a.cloud.databricks.com` (serverless compute — no clusters to manage) |
 | **Catalog** | `banking` (Unity Catalog, managed Delta tables) |
 | **Sources** | Azure SQL Server `PK_Banking_DB` + UC Volume `/Volumes/banking/source/volume/` |
-| **Pipeline** | 7 source tables → 7 silver tables (+ DQ quarantine) → 8 gold marts |
-| **Orchestration** | 4 Lakeflow Jobs (1 master + 3 child) |
-| **Status** | ✅ Master job green end-to-end (last runs SUCCESS) |
+| **Pipeline** | 7 source tables → 7 silver tables (+ DQ quarantine) → 8 gold marts + 2 AI gold tables |
+| **Orchestration** | 5 Lakeflow Jobs (1 master + 3 child + 1 AI training) |
+| **Status** | ✅ Master job green end-to-end · AI training job green (2026-12-04 — both models at v2 champion) |
 
 ---
 
@@ -48,19 +48,24 @@ azurewindows.net:1433 · PK_Banking_DB        ├── credit_bureau_reports/
       │  escrow_summary · escrow_monthly_…  │
       │  escrow_account_detail              │
      └──────────────────┬──────────────────┘
-            ┌───────────┼───────────┐
-            ▼           ▼           ▼
-     AI/BI Dashboard   Genie      Gmail email
-     (5 pages, auto    agent      run summary
-      refresh after    over gold  (status per
-      each run)        marts     table)
+                        ▼
+      ┌─────────────────────────────────────┐
+      │  AI/ML · banking.ai + ml_models    │  features → MLflow training →
+      │  (notebooks 00–06, see §8)          │  champion scoring → 2 AI gold tables
+      └──────────────────┬──────────────────┘
+             ┌───────────┼───────────┐
+             ▼           ▼           ▼
+      AI/BI Dashboard   Genie      Gmail email
+      (6 pages incl.     agent      (run summary
+       AI page; auto     over 10    + AI section)
+       refresh)          tables)
 ```
 
 ### How the metadata-driven design works
 
 No notebook hard-codes what to load. Every run reads its configuration from the `banking.metadata` schema:
 
-1. **`banking.metadata.tables`** — the master registry (15 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order).
+1. **`banking.metadata.tables`** — the master registry (17 rows): one entry per source table (source system, schema, source table or volume path, target layers, active flag, load order) and per gold mart (with `gold_schema` target and load order), plus the two AI gold tables (source_system `ai`, ids 16/17).
 2. **`banking.metadata.table_parameters`** — per-table load config: `load_type` (MERGE / APPEND / FULL), `primary_key`, `watermark_column`.
 3. **`banking.metadata.table_watermarks`** — last successfully loaded position per table, enabling incremental extraction.
 4. **`banking.metadata.pipeline_runs`** — a run-by-run audit trail (run id, table, status, record counts) that the email notification reads to build its summary.
@@ -76,8 +81,9 @@ To onboard a **new source table**, you only add one row to `metadata.tables` plu
 | Storage | Delta Lake (managed) | Unity Catalog catalog `banking` with schemas `bronze` / `silver` / `gold` / `metadata` |
 | Governance | Unity Catalog + secret scope | Credentials in `banking-scope`; no secrets in code or Git |
 | Orchestration | Lakeflow Jobs | Master job + 3 child jobs, `for_each` task loops, task values |
-| Analytics | AI/BI Dashboards | Lakeview dashboard, 5 pages, dashboard subscription task |
-| Conversational AI | Genie | Agent over the gold marts |
+| Analytics | AI/BI Dashboards | Lakeview dashboard, 6 pages (incl. AI Banking Intelligence), dashboard subscription task |
+| Machine Learning | scikit-learn + MLflow | IsolationForest + RandomForest, tracked in MLflow, registered in UC `banking.ml_models` with `champion` alias |
+| Conversational AI | Genie | Agent over the gold + AI tables |
 | Notification | Gmail SMTP | Per-run summary email (SUCCESS/FAILED per table) |
 
 ---
@@ -126,7 +132,29 @@ Setup_Metadata/
                                       #   metadata.tables / table_parameters
 Email_Notification/
   Send_Email.ipynb                   # Gmail SMTP summary driven by run_id widget; reads
-                                      #   banking.metadata.pipeline_runs; app-password secret
+                                      #   banking.metadata.pipeline_runs; app-password secret;
+                                      #   guarded AI summary section (latest AI findings +
+                                      #   AI gold counts) appended to the body
+AI_ML/
+  00_AI_Pipeline_Drive.ipynb         # AI orchestrator — widget run_training (false = inference
+                                      #   only, true = retrain first); runs 01 → (02, 03) → 05
+                                      #   → 04 → 06; registers AI gold tables in metadata
+                                      #   (ids 16/17); audits each stage; NEVER raises
+  01_AI_Feature_Engineering.ipynb    # banking.ai.transaction_features (19,637 rows) +
+                                      #   customer_risk_features (5,000 rows, labelled)
+  02_Transaction_Anomaly_Detection.ipynb  # IsolationForest (contamination 0.01, temporal
+                                      #   80/20 split); MLflow → UC transaction_anomaly_model
+  03_Customer_Risk_Prediction.ipynb  # RandomForest full vs internal-only features; honest
+                                      #   caveat: synthetic labels are not predictive (§8)
+  04_Model_Evaluation_MLflow.ipynb   # banking.ai.model_evaluation_summary — one row per UC
+                                      #   model version with MLflow metrics
+  05_AI_Inference_Pipeline.ipynb     # champion-alias scoring → idempotent MERGE into
+                                      #   banking.gold.transaction_anomaly_alerts +
+                                      #   ai_customer_risk_predictions
+  06_AI_Pipeline_Monitoring_Assistant.ipynb  # banking.ai.pipeline_health_summary — stale runs,
+                                      #   failure/DQ patterns, root causes, actions
+  utils/
+    ai_utils.ipynb                   # start/finish_ai_audit helpers (pipeline_runs layer 'AI')
 ```
 
 All gold notebooks follow the same fixed pattern: a Python cell running `spark.sql("""CREATE OR REPLACE TABLE banking.gold.<name> AS SELECT …""")`, a row-count check, and `dbutils.notebook.exit(<count>)` so the driver can capture results.
@@ -143,7 +171,7 @@ All gold notebooks follow the same fixed pattern: a Python cell running `spark.s
 | 6 | payment_gateway_logs | Volume `…/payment_gateway_logs/` | APPEND | txn_id | processed_timestamp |
 | 7 | escrow_ledger | Volume `…/escrow_ledger/` | MERGE | escrow_id | updated_at |
 
-Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary, 13 escrow_summary, 14 escrow_monthly_trend, 15 escrow_account_detail. Silver source table 12 (`escrow_ledger`, blob) feeds them.
+Gold marts registered in metadata (source_system = `silver`): 7 customer_360, 8 branch_performance, 9 transaction_channel_summary, 10 daily_bank_kpi, 11 risk_customer_summary, 13 escrow_summary, 14 escrow_monthly_trend, 15 escrow_account_detail. Silver source table 12 (`escrow_ledger`, blob) feeds them. The AI gold tables are registered with source_system `ai`: 16 `transaction_anomaly_alerts`, 17 `ai_customer_risk_predictions` (load orders 8/9), written by `AI_ML/00–05` rather than `Silver_to_Gold`.
 
 ---
 
@@ -181,7 +209,7 @@ Bronze mirrors the same columns (plus `insert_timestamp`) before cleansing. The 
 
 > Row counts as of 2026-12-03; they evolve with each master-job run.
 
-## 6. Orchestration — the 4 Jobs
+## 6. Orchestration — the 5 Jobs
 
 ### Master job
 
@@ -195,8 +223,10 @@ PKBank_Master_job
 │        · task 2 with job param source_system=blob
 │        (each filters banking.metadata.tables by source_system)
 ├── 3. Silver_to_Gold   (runs after BOTH finish) → PKBank_Silver_to_Gold
-├── 4. Send_Email       (notebook, run_id={{job.run_id}}) → Gmail summary
-└── 5. PKBank           (dashboard task) → dashboard snapshot email
+├── 4. AI_Pipeline      (00_AI_Pipeline_Drive, run_training=false) — leaf task after
+│                       Silver_to_Gold: an AI failure is recorded, never blocks anything
+├── 5. Send_Email       (notebook, run_id={{job.run_id}}) → Gmail summary
+└── 6. PKBank           (dashboard task) → dashboard snapshot email
                           to the subscriber list
 ```
 
@@ -207,6 +237,7 @@ PKBank_Master_job
 | **PKBank_Source_to_Silver** ([id 51239090741151](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/51239090741151)) | `01_Read_Tables_List` → **for_each** loop over `table_metadata` (concurrency 4) → inner job per table |
 | **PKBank_Source_to_Silver_inner** ([id 340359519935274](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/340359519935274)) | `02_Read_Table_Parameters` (sets task value `table_parameters`) → `03_Source_to_Bronze` → `04_Bronze_to_Silver`, with `{{tasks.Get_list_of_Parameters.values.table_parameters}}` passed down |
 | **PKBank_Silver_to_Gold** ([id 486501818413098](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/486501818413098)) | `01_Read_Tables_List` → **for_each** over gold tables → `Silver_to_Gold_Drive` per table |
+| **PKBank_AI_Training_job** ([id 211204795865541](https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/211204795865541)) | daily 02:00 UTC: `00_AI_Pipeline_Drive` with `run_training=true` — retrains both models, registers new champion versions, re-scores the AI gold tables |
 
 The `for_each` pattern means a table added to metadata is picked up without touching any job definition; concurrency 4 keeps 4 tables loading in parallel.
 
@@ -244,21 +275,59 @@ The `for_each` pattern means a table added to metadata is picked up without touc
 
 *7 KPIs (funds held, total deposited, total released, active, pending release, overdue, avg. days to release) plus balances by status, counts by type, opened-by-month and released-by-month trends, opened vs released comparison, top-10 escrows by balance, and the overdue escrow list.*
 
+#### AI Banking Intelligence
+
+*Counters (scored transactions · flagged anomalies · flag rate · high-risk customers), a predicted-risk distribution, flag rate by channel and month, and the top flagged transactions — from the two AI gold tables (§8), with an on-page review-only caveat.*
+
 The images above are generated from the gold marts (in [`assets/`](assets/)); open the [live dashboard](https://dbc-74b9bcb5-736a.cloud.databricks.com/dashboardsv3/01f1ea37101e100387a170809ccd26cf) for interactive filtering and the latest numbers. A **dashboard task** at the end of every master run also emails a snapshot of the dashboard to the subscriber, so the numbers land in the inbox alongside the run summary.
 
 ### 🧞 [PK Banking Branch and Customer Performance Insights (Genie)](https://dbc-74b9bcb5-736a.cloud.databricks.com/genie/rooms/01f1ea3f4eaf193a8469becb72952317)
 
-Ask natural-language questions directly against the gold tables — e.g. *“Which branch has the most high-risk customers?”*, *“Show monthly transaction volume by channel”*, *“Who are the top 10 customers by balance and what's their risk grade?”*. The space spans **8 tables** — the five banking marts plus all three escrow marts — with escrow sample questions such as *“How much is currently held in escrow?”* and *“Which escrow types have the most overdue releases?”*.
+Ask natural-language questions directly against the gold tables — e.g. *“Which branch has the most high-risk customers?”*, *“Show monthly transaction volume by channel”*, *“Who are the top 10 customers by balance and what's their risk grade?”*. The space spans **10 tables** — the five banking marts, the three escrow marts, and the two AI gold tables (`transaction_anomaly_alerts`, `ai_customer_risk_predictions`) — with escrow sample questions such as *“How much is currently held in escrow?”* and *“Which escrow types have the most overdue releases?”*, plus AI questions like *“How many transactions are flagged as anomalous?”* and *“Which customers are predicted high risk?”*.
 
 ### ✉️ Email notification
 
-`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Escrow runs add a **data-quality quarantine section**: rejected rows for the run (from `silver.escrow_ledger_rejects`, grouped by escrow type and reject reasons) render as a second table, and the subject line carries `Quarantined: N` so a DQ breach is visible before the email is opened. A failed SMTP send now **raises** instead of logging silently, so the job task fails loudly.
+`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Escrow runs add a **data-quality quarantine section**: rejected rows for the run (from `silver.escrow_ledger_rejects`, grouped by escrow type and reject reasons) render as a second table, and the subject line carries `Quarantined: N` so a DQ breach is visible before the email is opened. A failed SMTP send now **raises** instead of logging silently, so the job task fails loudly. A guarded **AI Banking Insights** block (try/except, same pattern as the quarantine section) appends the latest AI pipeline-health findings and AI gold counts (flagged transactions, high-risk customers) to the body — if the AI layer is unavailable, the email still goes out without it.
 
 Credentials come from secret scope `banking-scope` — never stored in the repo.
 
 ---
 
-## 8. How to Run
+## 8. AI/ML Banking Intelligence
+
+An AI/ML layer extends the pipeline: two models scored over the banking data, published to two AI gold tables, and surfaced in the dashboard, Genie, and the run email. It is isolated by design — a leaf task in the master job and error-swallowing stage runners mean an AI failure is recorded in `pipeline_runs` and reported, but never breaks the banking pipeline, email, or dashboard.
+
+### What is implemented
+
+| Component | Where | Detail |
+| --- | --- | --- |
+| Feature engineering | `AI_ML/01` → `banking.ai.transaction_features` (19,637 rows) + `customer_risk_features` (5,000) | transaction features (amount z-scores, velocity, first-txn flags, channel/type patterns) and customer features (financial, engagement, bureau) with defensive casts for the untyped blob tables |
+| Anomaly model | `AI_ML/02` → `banking.ml_models.transaction_anomaly_model` | IsolationForest, 22 features, temporal 80/20 split, contamination 0.01; holdout flag rate 0.59%; current champion v2 |
+| Risk model | `AI_ML/03` → `banking.ml_models.customer_risk_model` | RandomForest, 5-fold CV, full (internal + bureau) vs internal-only feature sets; current champion v2 |
+| Evaluation | `AI_ML/04` → `banking.ai.model_evaluation_summary` | one row per UC model version with MLflow metrics; exactly one champion per model asserted |
+| Inference | `AI_ML/05` → `banking.gold.transaction_anomaly_alerts` (19,637; 181 ANOMALOUS ≈ 0.92%) + `ai_customer_risk_predictions` (5,000; HIGH 1,426 / MEDIUM 1,740 / LOW 1,834) | champion models loaded by `@champion` alias; idempotent MERGE on txn_id / customer_id |
+| Monitoring | `AI_ML/06` → `banking.ai.pipeline_health_summary` | stale runs, escrow DQ rejection patterns, run overview — each with a rule-based root cause and recommended action |
+| Driver | `AI_ML/00_AI_Pipeline_Drive` | `run_training` widget (false = inference only); registers AI tables in metadata (ids 16/17); writes audit rows (layer `AI`); emits exit JSON; never raises |
+| Jobs | master-job leaf task `AI_Pipeline` + **PKBank_AI_Training_job** (daily 02:00 UTC, `run_training=true`) | training run verified green 2026-12-04: both models retrained to v2, champion alias moved, gold re-scored, audits written |
+| Consumption | dashboard page "AI Banking Intelligence", Genie (2 AI tables + 4 sample questions), email AI section | AI signals shown alongside the banking marts, with review-only caveats |
+
+### Honest caveats
+
+* **The customer risk model is not a validated credit signal.** Holdout accuracy is ~35% against a 33% random baseline — the synthetic `risk_grade` labels are essentially uncorrelated with the features. The value is the training → MLflow → UC registry → inference plumbing, not the predictions.
+* **Anomaly flags are review signals, not confirmed fraud.** The ~0.9% flag rate is an artifact of the contamination parameter on clean data; flags are dominated by large-amount transactions.
+* Predicted counts drift slightly between retrains (borderline customers can switch categories).
+
+### Planned (not yet implemented)
+
+* Real-time scoring through a Model Serving endpoint (batch only today)
+* Champion–challenger promotion with acceptance criteria (the newest training run simply becomes champion today)
+* SQL alerts / expectations for AI-table freshness and drift
+* Drift-triggered retraining (fixed daily schedule today)
+* A supervised risk model once real labels exist, and a human review feedback loop for flagged transactions
+
+---
+
+## 9. How to Run
 
 ### Prerequisites (one-time)
 
@@ -271,13 +340,13 @@ Credentials come from secret scope `banking-scope` — never stored in the repo.
 
 ### Run it
 
-Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 8 gold marts → emails the run summary → emails the dashboard snapshot.
+Trigger **PKBank_Master_job** (Run Now). That single run: ingests both sources in parallel → refreshes silver → rebuilds all 8 gold marts → re-scores the 2 AI gold tables (batch inference, champion models) → emails the run summary → emails the dashboard snapshot. To retrain the models as well, run **PKBank_AI_Training_job** (or the driver with `run_training=true`).
 
 To run a single table manually instead, set `table_metadata` (JSON with **both** `table_id` and `table_name`) plus `run_id` as job/notebook parameters — `Silver_to_Gold_Drive` raises `ValueError` when its widgets are empty.
 
 ---
 
-## 9. Project History — Issues Hit & Fixed
+## 10. Project History — Issues Hit & Fixed
 
 | Date | Issue | Fix |
 | --- | --- | --- |
@@ -290,9 +359,13 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 | 2026-12-02 | Escrow source rows used invalid `PENDING_RELEASE` status and future dates | Status domain normalized to `PENDING`; source CSVs regenerated with valid dates |
 | 2026-12-03 | Gmail send failures were swallowed (task stayed green even on SMTP error) | `Send_Email` re-raises after logging, so failures surface in the job |
 | 2026-12-03 | End-to-end validation: new/update/reject/reprocess scenarios + full master job | All verified (runs 20261203001, 20261203002; job run 222864900155578 — all SUCCESS) |
+| 2026-12-04 | `04_Model_Evaluation_MLflow` title cell was Python holding markdown → SyntaxError when run via `dbutils.notebook.run` | Converted to a `%md` cell |
+| 2026-12-04 | Genie PATCH rejected: `column_configs` must be sorted by column_name | Re-sorted, PATCH applied (10 tables, 10 questions) |
+| 2026-12-04 | Dashboard page save rejected: counters need `spec.data.queryName`; line-chart y encoding must not carry `fieldName`/`displayName` | Fixed; page verified (all datasets SUCCESS) |
+| 2026-12-04 | AI/ML layer added: notebooks 00–06, 2 UC models, 2 AI gold tables, jobs, dashboard page, Genie tables, email section | Training job run 83912491568869 SUCCESS — both models at v2 champion, gold re-scored, audits written |
 
 
-## 10. Quick Links
+## 11. Quick Links
 
 | Asset | Link |
 | --- | --- |
@@ -303,7 +376,8 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 | Source_to_Silver job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/51239090741151 |
 | Source_to_Silver_inner job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/340359519935274 |
 | Silver_to_Gold job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/486501818413098 |
+| AI training job | https://dbc-74b9bcb5-736a.cloud.databricks.com/jobs/211204795865541 |
 
 ---
 
-*Last updated: 2026-12-03*
+*Last updated: 2026-12-04*
