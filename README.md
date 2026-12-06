@@ -9,7 +9,7 @@ A fully **metadata-driven Medallion Architecture** pipeline that ingests banking
 | **Sources** | Azure SQL Server `PK_Banking_DB` + UC Volume `/Volumes/banking/source/volume/` |
 | **Pipeline** | 7 source tables → 7 silver tables (+ DQ quarantine) → 8 gold marts + 2 AI gold tables |
 | **Orchestration** | 5 Lakeflow Jobs (1 master + 3 child + 1 AI training) |
-| **Status** | ✅ Master job green end-to-end · AI training job green (2026-12-04 — both models at v2 champion) |
+| **Status** | ✅ Master job green end-to-end · AI layer audited, fixed & re-validated (2026-12-05 — anomaly model **v3** champion, risk model v2 champion) |
 
 ---
 
@@ -287,7 +287,7 @@ Ask natural-language questions directly against the gold tables — e.g. *“Whi
 
 ### ✉️ Email notification
 
-`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Escrow runs add a **data-quality quarantine section**: rejected rows for the run (from `silver.escrow_ledger_rejects`, grouped by escrow type and reject reasons) render as a second table, and the subject line carries `Quarantined: N` so a DQ breach is visible before the email is opened. A failed SMTP send now **raises** instead of logging silently, so the job task fails loudly. A guarded **AI Banking Insights** block (try/except, same pattern as the quarantine section) appends the latest AI pipeline-health findings and AI gold counts (flagged transactions, high-risk customers) to the body — if the AI layer is unavailable, the email still goes out without it.
+`Send_Email` reads `banking.metadata.pipeline_runs` for the incoming `run_id`, builds an HTML table (one row per gold table: name, status, records) and sends it via Gmail SMTP (subject like `NeoBank | SUCCESS | End to End Run`). Escrow runs add a **data-quality quarantine section**: rejected rows for the run (from `silver.escrow_ledger_rejects`, grouped by escrow type and reject reasons) render as a second table, and the subject line carries `Quarantined: N` so a DQ breach is visible before the email is opened. A failed SMTP send now **raises** instead of logging silently, so the job task fails loudly. A guarded **AI Banking Insights** block (try/except, same pattern as the quarantine section) computes the latest AI pipeline-health findings and AI gold counts (flagged transactions, high-risk customers) **before the email body is assembled**, so every send includes them — if the AI layer is unavailable, a short "unavailable" note is embedded and the email still goes out.
 
 Credentials come from secret scope `banking-scope` — never stored in the repo.
 
@@ -301,20 +301,35 @@ An AI/ML layer extends the pipeline: two models scored over the banking data, pu
 
 | Component | Where | Detail |
 | --- | --- | --- |
-| Feature engineering | `AI_ML/01` → `banking.ai.transaction_features` (19,637 rows) + `customer_risk_features` (5,000) | transaction features (amount z-scores, velocity, first-txn flags, channel/type patterns) and customer features (financial, engagement, bureau) with defensive casts for the untyped blob tables |
-| Anomaly model | `AI_ML/02` → `banking.ml_models.transaction_anomaly_model` | IsolationForest, 22 features, temporal 80/20 split, contamination 0.01; holdout flag rate 0.59%; current champion v2 |
+| Feature engineering | `AI_ML/01` → `banking.ai.transaction_features` (19,637 rows) + `customer_risk_features` (5,000) | transaction features (amount z-scores, velocity, first-txn flags, channel/type patterns) and customer features (financial, engagement, bureau) with defensive casts for the untyped blob tables; **all account-history features are causal** — prior-transaction-only windows and a train-window amount reference (§8.1) |
+| Anomaly model | `AI_ML/02` → `banking.ml_models.transaction_anomaly_model` | IsolationForest, 22 features, temporal 80/20 split, contamination 0.01; severity = 1 − minmax(raw) so **higher = more anomalous**; holdout flag rate 3.62% (142/3,928); current champion **v3** (2026-12-05, corrected score direction — §8.1) |
 | Risk model | `AI_ML/03` → `banking.ml_models.customer_risk_model` | RandomForest, 5-fold CV, full (internal + bureau) vs internal-only feature sets; current champion v2 |
 | Evaluation | `AI_ML/04` → `banking.ai.model_evaluation_summary` | one row per UC model version with MLflow metrics; exactly one champion per model asserted |
-| Inference | `AI_ML/05` → `banking.gold.transaction_anomaly_alerts` (19,637; 181 ANOMALOUS ≈ 0.92%) + `ai_customer_risk_predictions` (5,000; HIGH 1,426 / MEDIUM 1,740 / LOW 1,834) | champion models loaded by `@champion` alias; idempotent MERGE on txn_id / customer_id |
+| Inference | `AI_ML/05` → `banking.gold.transaction_anomaly_alerts` (19,637; 300 ANOMALOUS ≈ 1.53%) + `ai_customer_risk_predictions` (5,000; HIGH 1,429 / MEDIUM 1,740 / LOW 1,831) | champion models loaded by `@champion` alias; idempotent MERGE on txn_id / customer_id; interpretable `flag_reason` per flagged row |
 | Monitoring | `AI_ML/06` → `banking.ai.pipeline_health_summary` | stale runs, escrow DQ rejection patterns, run overview — each with a rule-based root cause and recommended action |
 | Driver | `AI_ML/00_AI_Pipeline_Drive` | `run_training` widget (false = inference only); registers AI tables in metadata (ids 16/17); writes audit rows (layer `AI`); emits exit JSON; never raises |
-| Jobs | master-job leaf task `AI_Pipeline` + **PKBank_AI_Training_job** (daily 02:00 UTC, `run_training=true`) | training run verified green 2026-12-04: both models retrained to v2, champion alias moved, gold re-scored, audits written |
+| Jobs | master-job leaf task `AI_Pipeline` + **PKBank_AI_Training_job** (daily 02:00 UTC, `run_training=true`) | training run verified green 2026-12-04; 2026-12-05 audit fixes re-validated end-to-end (master job run 791197084009288 — all 6 tasks SUCCESS) |
 | Consumption | dashboard page "AI Banking Intelligence", Genie (2 AI tables + 4 sample questions), email AI section | AI signals shown alongside the banking marts, with review-only caveats |
+
+### 8.1 Score interpretation, causality and tests
+
+**Score direction (fixed 2026-12-05).** `sklearn`'s `IsolationForest.score_samples` returns **lower** raw scores for **more** anomalous observations. The model inverts this into a severity score — `anomaly_score = 1 − (raw − raw_min) / (raw_max − raw_min)` — so in `transaction_anomaly_alerts` **higher = more anomalous**, always in [0, 1]. The flag threshold is the training score at the `contamination` quantile (the lowest 1% of training scores), and both the threshold and the normalization constants are embedded in the logged pyfunc model, so inference (`AI_ML/05`) always uses exactly what training fitted.
+
+**Leakage prevention (fixed 2026-12-05).** Every account-history feature in `transaction_features` is computed from **prior transactions only** — `ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING` windows ordered by `(txn_timestamp, txn_id)` — so a row is never described by its own or later transactions. Velocity counters use causal 24 h / 7 d `RANGE` windows, and the bank-wide amount reference (`amount_pct_trainref`) is fitted (min/max) on the training window only and then reused unchanged, so holdout rows cannot reshape their own reference.
+
+**Tests (notebook cells, results from the 2026-12-05 re-validation):**
+
+* **Direction test** (`02`, runs before every training): synthetic inliers vs planted outliers — outliers raw mean −0.7713 < inliers −0.4345, severity 0.957 > 0.136. PASSED, and logged as the `synthetic_direction_test_passed` MLflow metric.
+* **Causality self-test** (`01`): independent self-join recomputation of prior avg/count/max over sample accounts — 167 rows checked, 0 mismatches, first transactions carry empty history. PASSED.
+* **Training → v3 champion:** train flag rate 1.0058% (matches contamination 0.01); holdout 142/3,928 = 3.62% with genuinely extreme top anomalies (up to 51× an account's average amount, z-score 231).
+* **Inference re-score:** 300 ANOMALOUS (1.53%) with avg severity 0.745 vs 0.285 for NORMAL; the highest NORMAL score (0.6746) stays below the threshold (0.6752).
+* **End-to-end:** master job run 791197084009288 — all 6 tasks SUCCESS, including AI_Pipeline and the restructured Send_Email (AI section computed before the body is assembled and sent).
 
 ### Honest caveats
 
 * **The customer risk model is not a validated credit signal.** Holdout accuracy is ~35% against a 33% random baseline — the synthetic `risk_grade` labels are essentially uncorrelated with the features. The value is the training → MLflow → UC registry → inference plumbing, not the predictions.
-* **Anomaly flags are review signals, not confirmed fraud.** The ~0.9% flag rate is an artifact of the contamination parameter on clean data; flags are dominated by large-amount transactions.
+* **Anomaly flags are review signals, not confirmed fraud.** The 1.5% flag rate is an artifact of the contamination parameter on clean data; flags are dominated by large-amount transactions relative to the account's own prior history.
+* **Model versions v1/v2 of the anomaly model flagged the wrong end of the score distribution** (fixed 2026-12-05, see §10): sklearn's raw scores are lower for more anomalous rows and the original normalization inverted them, so v1/v2 flagged the most *normal* ~1%. Fixed in v3 and the gold tables were re-scored; any analysis based on rows flagged before 2026-12-05 is invalid.
 * Predicted counts drift slightly between retrains (borderline customers can switch categories).
 
 ### Planned (not yet implemented)
@@ -363,6 +378,7 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 | 2026-12-04 | Genie PATCH rejected: `column_configs` must be sorted by column_name | Re-sorted, PATCH applied (10 tables, 10 questions) |
 | 2026-12-04 | Dashboard page save rejected: counters need `spec.data.queryName`; line-chart y encoding must not carry `fieldName`/`displayName` | Fixed; page verified (all datasets SUCCESS) |
 | 2026-12-04 | AI/ML layer added: notebooks 00–06, 2 UC models, 2 AI gold tables, jobs, dashboard page, Genie tables, email section | Training job run 83912491568869 SUCCESS — both models at v2 champion, gold re-scored, audits written |
+| 2026-12-05 | Code audit found 3 real defects: anomaly score direction inverted (v1/v2 flagged the most *normal* 1%), account-history features leaked future transactions, and Send_Email computed its AI section *after* sending (insertion was a no-op) | Direction inverted into a severity score (higher = more anomalous) + synthetic direction test cell; causal prior-only feature windows + causality self-test cell; Send_Email reordered (AI computed → body assembled → one send). Retrained to v3 champion, gold re-scored (300 ANOMALOUS), master job E2E run 791197084009288 all green |
 
 
 ## 11. Quick Links
@@ -380,4 +396,4 @@ To run a single table manually instead, set `table_metadata` (JSON with **both**
 
 ---
 
-*Last updated: 2026-12-04*
+*Last updated: 2026-12-06*

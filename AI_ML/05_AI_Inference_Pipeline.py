@@ -42,7 +42,7 @@ ANOMALY_FEATURES = [
     "acct_failed_txn_count", "acct_distinct_channels", "acct_distinct_types",
     "channel_share_acct", "type_share_acct", "is_acct_max_amount",
     "amount_vs_acct_avg", "amount_zscore_acct", "amount_vs_acct_max",
-    "amount_pct_global",
+    "amount_pct_trainref",
 ]
 RISK_FEATURES = [
     "age_years", "kyc_verified", "kyc_rejected",
@@ -93,7 +93,7 @@ pred = anomaly_model.predict(tx_pdf[ANOMALY_FEATURES].copy()).set_index(tx_pdf.i
 alerts_pdf = tx_pdf[[
     "txn_id", "txn_timestamp", "customer_id", "account_id", "branch_code",
     "txn_type", "channel", "status", "amount",
-    "amount_vs_acct_avg", "amount_zscore_acct", "amount_pct_global",
+    "amount_vs_acct_avg", "amount_zscore_acct", "amount_pct_trainref",
     "is_acct_max_amount", "is_night", "txn_count_prev_24h",
     "time_since_prev_txn_sec", "channel_share_acct", "acct_txn_count",
 ]].copy()
@@ -111,9 +111,9 @@ def flag_reason(r):
     if pd.notnull(r["amount_zscore_acct"]) and abs(r["amount_zscore_acct"]) >= 3:
         reasons.append(f"amount is {r['amount_zscore_acct']:.1f} std deviations from this account's typical amount")
     if pd.notnull(r["is_acct_max_amount"]) and r["is_acct_max_amount"] == 1:
-        reasons.append("largest amount ever recorded on this account")
-    if pd.notnull(r["amount_pct_global"]) and r["amount_pct_global"] >= 0.99:
-        reasons.append("among the largest transactions bank-wide")
+        reasons.append("largest amount recorded on this account so far (prior history)")
+    if pd.notnull(r["amount_pct_trainref"]) and r["amount_pct_trainref"] >= 0.99:
+        reasons.append("among the largest transactions bank-wide (vs training reference)")
     if pd.notnull(r["txn_count_prev_24h"]) and r["txn_count_prev_24h"] >= 5:
         reasons.append(f"high velocity: {int(r['txn_count_prev_24h'])} transactions in the prior 24h")
     if pd.notnull(r["time_since_prev_txn_sec"]) and r["time_since_prev_txn_sec"] <= 60:

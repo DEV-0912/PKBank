@@ -62,7 +62,7 @@ FEATURE_COLS = [
     "acct_failed_txn_count", "acct_distinct_channels", "acct_distinct_types",
     "channel_share_acct", "type_share_acct", "is_acct_max_amount",
     "amount_vs_acct_avg", "amount_zscore_acct", "amount_vs_acct_max",
-    "amount_pct_global",
+    "amount_pct_trainref",
 ]
 
 spark.sql("CREATE SCHEMA IF NOT EXISTS banking.ml_models")
@@ -74,6 +74,44 @@ except Exception as e:
 
 mlflow.set_experiment(EXPERIMENT_NAME)
 print(f"Experiment: {EXPERIMENT_NAME} | contamination={CONTAMINATION}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Direction validation test (synthetic)
+# DBTITLE 1,Direction validation test — synthetic normal vs anomalous points
+# sklearn IsolationForest.score_samples returns LOWER values for MORE anomalous
+# observations. This test proves the direction empirically before any real data
+# is scored: synthetic inliers and planted outliers are scored, and we assert
+# (1) raw scores are lower for outliers, and (2) the severity transform used in
+# this notebook (1 - min-max) ranks outliers ABOVE inliers. If this fails, the
+# model would silently flag the most NORMAL transactions.
+
+_rng = np.random.RandomState(0)
+X_in_synth = _rng.normal(0.0, 1.0, size=(1000, 2))
+X_out_synth = _rng.uniform(20.0, 30.0, size=(25, 2))
+X_synth = np.vstack([X_in_synth, X_out_synth])
+
+_probe = IsolationForest(
+    n_estimators=100, contamination=25 / len(X_synth), random_state=0
+).fit(X_synth)
+_raw_synth = _probe.score_samples(X_synth)
+
+assert _raw_synth[:1000].mean() > _raw_synth[1000:].mean(), (
+    "score_samples direction changed: raw scores are NOT lower for outliers — "
+    "re-check the inversion logic below before training."
+)
+
+_s_min, _s_max = float(_raw_synth.min()), float(_raw_synth.max())
+_sev_synth = 1.0 - (_raw_synth - _s_min) / (_s_max - _s_min)
+assert _sev_synth[1000:].mean() > _sev_synth[:1000].mean(), (
+    "severity transform does not rank outliers above inliers."
+)
+
+direction_test_passed = True
+print(f"Direction test PASSED: synthetic outliers raw mean {_raw_synth[1000:].mean():.4f} "
+      f"< inliers {_raw_synth[:1000].mean():.4f}; severity outliers {_sev_synth[1000:].mean():.3f} "
+      f"> inliers {_sev_synth[:1000].mean():.3f}")
+
 
 # COMMAND ----------
 
@@ -117,20 +155,23 @@ iforest = IsolationForest(
 )
 iforest.fit(X_train)
 
-# Raw scores: sklearn score_samples is higher = more anomalous
+# Raw scores: sklearn score_samples is LOWER for MORE anomalous points
+# (negative = outlier) — proven by the synthetic direction test above.
 train_raw = iforest.score_samples(X_train)
 holdout_raw = iforest.score_samples(X_holdout)
 
-# Threshold + normalization fitted on the TRAINING distribution
-threshold_raw = float(np.quantile(train_raw, 1 - CONTAMINATION))
+# Threshold + normalization fitted on the TRAINING distribution: the lowest
+# CONTAMINATION fraction of training scores defines the flagging cut-off.
+threshold_raw = float(np.quantile(train_raw, CONTAMINATION))
 raw_min, raw_max = float(train_raw.min()), float(train_raw.max())
 
 def normalize_scores(raw):
-    return (raw - raw_min) / (raw_max - raw_min)
+    # Severity score in [0, 1]: HIGHER = more anomalous (raw inverted)
+    return 1.0 - (raw - raw_min) / (raw_max - raw_min)
 
 train_norm = normalize_scores(train_raw)
 holdout_norm = normalize_scores(holdout_raw)
-threshold_norm = float((threshold_raw - raw_min) / (raw_max - raw_min))
+threshold_norm = float(1.0 - (threshold_raw - raw_min) / (raw_max - raw_min))
 
 train_rate = float((train_norm >= threshold_norm).mean())
 holdout_rate = float((holdout_norm >= threshold_norm).mean())
@@ -171,13 +212,16 @@ class AnomalyPyfuncModel(mlflow.pyfunc.PythonModel):
             columns=self.feature_cols,
             index=X.index,
         )
+        # sklearn score_samples: LOWER raw = MORE anomalous. Invert into a
+        # severity score in [0, 1] where HIGHER = more anomalous, and flag
+        # rows whose severity clears the training-fitted threshold.
         raw = self.model.score_samples(X)
-        norm = (raw - self.raw_min) / (self.raw_max - self.raw_min)
+        severity = 1.0 - (raw - self.raw_min) / (self.raw_max - self.raw_min)
         return pd.DataFrame(
             {
-                "anomaly_score": np.clip(norm, 0.0, 1.0),
+                "anomaly_score": np.clip(severity, 0.0, 1.0),
                 "anomaly_label": np.where(
-                    norm >= self.threshold_norm, "ANOMALOUS", "NORMAL"
+                    severity >= self.threshold_norm, "ANOMALOUS", "NORMAL"
                 ),
             },
             index=X.index,
@@ -218,6 +262,7 @@ with mlflow.start_run(run_name=f"iforest_contam{CONTAMINATION}") as run:
     })
 
     mlflow.log_metrics({
+        "synthetic_direction_test_passed": 1.0 if direction_test_passed else 0.0,
         "train_anomaly_rate": train_rate,
         "holdout_anomaly_rate": holdout_rate,
         "anomaly_rate_stability_gap": holdout_rate - train_rate,

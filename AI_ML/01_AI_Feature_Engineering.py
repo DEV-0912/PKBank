@@ -52,9 +52,14 @@ print("Schema banking.ai ready")
 
 # DBTITLE 1,Build transaction features
 # DBTITLE 1,Build transaction features — banking.ai.transaction_features
-# Grain: one row per txn_id. Window features are causal (only PAST transactions
-# of the same account feed a row). The global amount percentile is computed over
-# the full history because inference batch-rescores all rows via MERGE.
+# Grain: one row per txn_id. ALL account-history features are CAUSAL: only
+# transactions strictly BEFORE the scored transaction (ordered by
+# txn_timestamp, txn_id) feed a row — future information never leaks into
+# historical features. Velocity windows (24 h / 7 d) are causal RANGE windows.
+# The global amount reference (amount_pct_trainref) is fitted on the TRAINING
+# window only (first ~80% of transactions by time, matching 02's temporal
+# split) and reused as-is for every later row, so holdout/inference rows never
+# reshape their own reference statistics.
 
 spark.sql("""
 CREATE OR REPLACE TABLE banking.ai.transaction_features AS
@@ -81,6 +86,25 @@ WITH tx AS (
       AND txn_timestamp IS NOT NULL
 ),
 
+train_cutoff AS (
+    -- Training reference window: first ~80% of transactions by time,
+    -- matching the chronological 80/20 split used by 02 for training/holdout.
+    SELECT MAX(txn_timestamp) AS train_end_ts
+    FROM (
+        SELECT txn_timestamp,
+               PERCENT_RANK() OVER (ORDER BY txn_timestamp) AS pr
+        FROM tx
+    )
+    WHERE pr < 0.80
+),
+
+train_amt AS (
+    -- Global amount reference statistics fitted on the TRAINING window only
+    SELECT MIN(tx.amount) AS amt_min, MAX(tx.amount) AS amt_max
+    FROM tx CROSS JOIN train_cutoff
+    WHERE tx.txn_timestamp <= train_cutoff.train_end_ts
+),
+
 tx_windowed AS (
     SELECT
         t.*,
@@ -88,43 +112,54 @@ tx_windowed AS (
         LAG(CAST(t.txn_timestamp AS LONG)) OVER (
             PARTITION BY t.account_id ORDER BY t.txn_timestamp
         ) AS prev_ts,
+        -- Causal velocity windows: strictly the 24 h / 7 d BEFORE this txn
         COUNT(*) OVER (
-            PARTITION BY t.account_id
-            ORDER BY CAST(t.txn_timestamp AS LONG)
+            PARTITION BY t.account_id ORDER BY CAST(t.txn_timestamp AS LONG)
             RANGE BETWEEN 86400 PRECEDING AND 1 PRECEDING
         ) AS txn_count_prev_24h,
         COUNT(*) OVER (
-            PARTITION BY t.account_id
-            ORDER BY CAST(t.txn_timestamp AS LONG)
+            PARTITION BY t.account_id ORDER BY CAST(t.txn_timestamp AS LONG)
             RANGE BETWEEN 604800 PRECEDING AND 1 PRECEDING
         ) AS txn_count_prev_7d,
-        PERCENT_RANK() OVER (ORDER BY t.amount) AS amount_pct_global
+        -- Account history STRICTLY BEFORE the current transaction (causal):
+        -- txn_id tie-break keeps rows deterministic for equal timestamps.
+        COUNT(*) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS acct_txn_count,
+        AVG(t.amount) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS acct_avg_amount,
+        COALESCE(STDDEV_SAMP(t.amount) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ), 0.0) AS acct_std_amount,
+        MAX(t.amount) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS acct_max_amount,
+        COALESCE(SUM(CASE WHEN t.status <> 'SUCCESS' THEN 1 ELSE 0 END) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ), 0) AS acct_failed_txn_count,
+        SIZE(COLLECT_SET(t.channel) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        )) AS acct_distinct_channels,
+        SIZE(COLLECT_SET(t.txn_type) OVER (
+            PARTITION BY t.account_id ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        )) AS acct_distinct_types,
+        COUNT(*) OVER (
+            PARTITION BY t.account_id, t.channel ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS acct_channel_count,
+        COUNT(*) OVER (
+            PARTITION BY t.account_id, t.txn_type ORDER BY t.txn_timestamp, t.txn_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS acct_type_count
     FROM tx t
-),
-
-acct_agg AS (
-    SELECT
-        account_id,
-        COUNT(*)                                AS acct_txn_count,
-        AVG(amount)                            AS acct_avg_amount,
-        COALESCE(STDDEV_SAMP(amount), 0.0)     AS acct_std_amount,
-        MAX(amount)                            AS acct_max_amount,
-        SUM(CASE WHEN status <> 'SUCCESS'
-                 THEN 1 ELSE 0 END)            AS acct_failed_txn_count,
-        COUNT(DISTINCT channel)                AS acct_distinct_channels,
-        COUNT(DISTINCT txn_type)               AS acct_distinct_types
-    FROM tx
-    GROUP BY account_id
-),
-
-acct_channel AS (
-    SELECT account_id, channel, COUNT(*) AS acct_channel_count
-    FROM tx GROUP BY account_id, channel
-),
-
-acct_type AS (
-    SELECT account_id, txn_type, COUNT(*) AS acct_type_count
-    FROM tx GROUP BY account_id, txn_type
 )
 
 SELECT
@@ -146,35 +181,33 @@ SELECT
     CASE WHEN w.prev_ts IS NULL
          THEN NULL
          ELSE w.ts_long - w.prev_ts END AS time_since_prev_txn_sec,
-    g.acct_txn_count,
-    g.acct_avg_amount,
-    g.acct_std_amount,
-    g.acct_max_amount,
-    g.acct_failed_txn_count,
-    g.acct_distinct_channels,
-    g.acct_distinct_types,
-    COALESCE(c.acct_channel_count, 0)  AS acct_channel_count,
-    COALESCE(c.acct_channel_count, 0) / g.acct_txn_count AS channel_share_acct,
-    COALESCE(ty.acct_type_count, 0)    AS acct_type_count,
-    COALESCE(ty.acct_type_count, 0) / g.acct_txn_count  AS type_share_acct,
-    CASE WHEN g.acct_max_amount > 0
-          AND w.amount >= g.acct_max_amount
+    w.acct_txn_count,
+    w.acct_avg_amount,
+    w.acct_std_amount,
+    w.acct_max_amount,
+    w.acct_failed_txn_count,
+    w.acct_distinct_channels,
+    w.acct_distinct_types,
+    COALESCE(w.acct_channel_count, 0)  AS acct_channel_count,
+    CASE WHEN w.acct_txn_count > 0
+         THEN w.acct_channel_count / w.acct_txn_count END AS channel_share_acct,
+    COALESCE(w.acct_type_count, 0)    AS acct_type_count,
+    CASE WHEN w.acct_txn_count > 0
+         THEN w.acct_type_count / w.acct_txn_count END AS type_share_acct,
+    CASE WHEN w.acct_max_amount > 0
+          AND w.amount >= w.acct_max_amount
          THEN 1 ELSE 0 END           AS is_acct_max_amount,
-    w.amount / NULLIF(g.acct_avg_amount, 0) AS amount_vs_acct_avg,
-    (w.amount - g.acct_avg_amount)
-        / NULLIF(g.acct_std_amount, 0)       AS amount_zscore_acct,
-    w.amount / NULLIF(g.acct_max_amount, 0) AS amount_vs_acct_max,
-    w.amount_pct_global,
+    w.amount / NULLIF(w.acct_avg_amount, 0) AS amount_vs_acct_avg,
+    (w.amount - w.acct_avg_amount)
+        / NULLIF(w.acct_std_amount, 0)       AS amount_zscore_acct,
+    w.amount / NULLIF(w.acct_max_amount, 0) AS amount_vs_acct_max,
+    LEAST(GREATEST((w.amount - r.amt_min)
+        / NULLIF(r.amt_max - r.amt_min, 0), 0.0), 1.0) AS amount_pct_trainref,
     CURRENT_TIMESTAMP() AS feature_build_ts
 FROM tx_windowed w
 JOIN banking.silver.accounts a
     ON w.account_id = a.account_id
-JOIN acct_agg g
-    ON w.account_id = g.account_id
-LEFT JOIN acct_channel c
-    ON w.account_id = c.account_id AND w.channel = c.channel
-LEFT JOIN acct_type ty
-    ON w.account_id = ty.account_id AND w.txn_type = ty.txn_type
+CROSS JOIN train_amt r
 """)
 
 tx_count = spark.table("banking.ai.transaction_features").count()
@@ -376,6 +409,67 @@ print("Transaction feature nulls:", nulls_tx)
 # Label distribution — check class balance for the supervised model
 print("risk_grade distribution:")
 display(cust_feats.groupBy("risk_grade").count().orderBy("risk_grade"))
+
+# COMMAND ----------
+
+# DBTITLE 1,Causality self-test (leakage prevention)
+# DBTITLE 1,Causality self-test — no future transactions may feed a feature
+# Independent recomputation: for a sample of accounts, prior-transaction
+# statistics are rebuilt with a plain self-join (all same-account transactions
+# strictly before the scored one, same (txn_timestamp, txn_id) ordering) and
+# compared to the window-computed features. Any mismatch = leakage.
+
+chk = spark.sql("""
+WITH sample_accts AS (
+    SELECT account_id
+    FROM banking.ai.transaction_features
+    GROUP BY account_id
+    HAVING COUNT(*) >= 5
+    ORDER BY account_id
+    LIMIT 25
+),
+f AS (
+    SELECT * FROM banking.ai.transaction_features
+    WHERE account_id IN (SELECT account_id FROM sample_accts)
+),
+expected AS (
+    SELECT f1.txn_id,
+           AVG(CAST(f2.amount AS DOUBLE)) AS exp_avg,
+           COUNT(f2.txn_id)              AS exp_cnt,
+           MAX(CAST(f2.amount AS DOUBLE)) AS exp_max
+    FROM f f1
+    JOIN banking.silver.transactions f2
+      ON f1.account_id = f2.account_id
+     AND (f2.txn_timestamp < f1.txn_timestamp
+          OR (f2.txn_timestamp = f1.txn_timestamp AND f2.txn_id < f1.txn_id))
+    GROUP BY f1.txn_id
+)
+SELECT
+    COUNT(*) AS checked,
+    SUM(CASE WHEN COALESCE(f.acct_txn_count, -1) <> COALESCE(e.exp_cnt, 0) THEN 1 ELSE 0 END) AS cnt_mismatch,
+    SUM(CASE WHEN COALESCE(ROUND(f.acct_avg_amount, 6), -999.0)
+                 <> COALESCE(ROUND(e.exp_avg, 6), -999.0) THEN 1 ELSE 0 END) AS avg_mismatch,
+    SUM(CASE WHEN COALESCE(ROUND(f.acct_max_amount, 6), -999.0)
+                 <> COALESCE(ROUND(e.exp_max, 6), -999.0) THEN 1 ELSE 0 END) AS max_mismatch
+FROM f LEFT JOIN expected e ON f.txn_id = e.txn_id
+""").collect()[0]
+
+assert chk["cnt_mismatch"] == 0, f"acct_txn_count leaks future rows: {chk}"
+assert chk["avg_mismatch"] == 0, f"acct_avg_amount leaks future rows: {chk}"
+assert chk["max_mismatch"] == 0, f"acct_max_amount leaks future rows: {chk}"
+
+# First transaction of every account must carry an empty (not future-shaped) history
+firsts = spark.sql("""
+    SELECT COUNT(*) AS bad
+    FROM banking.ai.transaction_features
+    WHERE acct_txn_count = 0 AND (acct_avg_amount IS NOT NULL OR acct_max_amount IS NOT NULL)
+""").collect()[0]["bad"]
+assert firsts == 0, f"{firsts} first transactions carry non-null history statistics"
+
+print(f"Causality self-test PASSED: {chk['checked']} rows verified against independent "
+      "prior-only recomputation (0 count / 0 avg / 0 max mismatches; "
+      "all first transactions carry empty history)")
+
 
 # COMMAND ----------
 
